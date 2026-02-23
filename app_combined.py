@@ -1,3 +1,4 @@
+import os
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -5,13 +6,22 @@ import torch
 import torch.nn as nn
 import joblib
 import matplotlib.pyplot as plt
+import tensorflow as tf
+import librosa
+import librosa.display
+import pickle
+import plotly.graph_objects as go
+import plotly.express as px
 from src.model import FusionModel
 from src.config import SEQUENCE_LENGTH, DEVICE
+
+# ==================== Get absolute path of script directory ====================
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ==================== Page Config ====================
 st.set_page_config(page_title="Soil Analysis Dashboard", layout="wide")
 st.title("🌱 Soil Analysis Dashboard")
-st.markdown("Predict **soil moisture at 20 cm** (multi‑modal) or **Total Organic Carbon** (hyperspectral CNN).")
+st.markdown("Predict **soil moisture**, **Total Organic Carbon**, **Fertility Score**, or **Pest Sounds**.")
 
 # ==================== Multi‑modal Model Definitions ====================
 soil_cols = ['SM_0_5cm', 'ST_0_5cm', 'SM_5cm', 'ST_5cm', 'ST_20cm',
@@ -22,14 +32,13 @@ meteo_cols = ['Air_Temp', 'Precip_Total', 'Wind_Speed', 'Rel_Humidity',
               'hour_sin', 'hour_cos', 'is_frozen', 'Wind_Dir_sin', 'Wind_Dir_cos']
 target_col_mm = 'SM_20cm'
 
-MM_MODEL_PATH = "models/best_model.pth"
-MM_SCALER_SOIL = "models/scaler_soil.pkl"
-MM_SCALER_METEO = "models/scaler_meteo.pkl"
-MM_SCALER_Y = "models/scaler_y_soil.pkl"
+MM_MODEL_PATH = os.path.join(SCRIPT_DIR, "models/best_model.pth")
+MM_SCALER_SOIL = os.path.join(SCRIPT_DIR, "models/scaler_soil.pkl")
+MM_SCALER_METEO = os.path.join(SCRIPT_DIR, "models/scaler_meteo.pkl")
+MM_SCALER_Y = os.path.join(SCRIPT_DIR, "models/scaler_y_soil.pkl")
 
 # ==================== CNN Model Definitions ====================
 class SpectralCNNWithAttention(nn.Module):
-    """1D CNN with self-attention for spectral data"""
     def __init__(self, input_length=2041, num_filters=[64, 128], kernel_size=5, num_heads=4, dropout=0.3):
         super().__init__()
         self.conv1 = nn.Conv1d(1, num_filters[0], kernel_size=kernel_size, padding=kernel_size//2)
@@ -51,26 +60,71 @@ class SpectralCNNWithAttention(nn.Module):
         self.layer_norm = nn.LayerNorm(num_filters[1])
 
     def forward(self, x):
-        # x: (batch, input_length)
-        x = x.unsqueeze(1)                     # (batch, 1, input_length)
+        x = x.unsqueeze(1)
         x = self.pool1(self.relu(self.bn1(self.conv1(x))))
-        x = self.pool2(self.relu(self.bn2(self.conv2(x))))  # (batch, num_filters[1], seq_len)
-        x = x.transpose(1, 2)                   # (batch, seq_len, num_filters[1])
+        x = self.pool2(self.relu(self.bn2(self.conv2(x))))
+        x = x.transpose(1, 2)
         x, _ = self.attention(x, x, x)
         x = self.layer_norm(x)
-        x = x.mean(dim=1)                        # (batch, num_filters[1])
+        x = x.mean(dim=1)
         x = self.dropout(self.relu(self.fc1(x)))
         x = self.dropout(self.relu(self.fc2(x)))
         x = self.fc3(x)
         return x.squeeze()
 
-CNN_MODEL_PATH = "models/cnn/soilwise_cnn.pth"
-CNN_SCALER_X = "models/cnn/scaler_X.pkl"
-CNN_SCALER_Y = "models/cnn/scaler_y.pkl"
+CNN_MODEL_PATH = os.path.join(SCRIPT_DIR, "models/cnn/soilwise_cnn.pth")
+CNN_SCALER_X = os.path.join(SCRIPT_DIR, "models/cnn/scaler_X.pkl")
+CNN_SCALER_Y = os.path.join(SCRIPT_DIR, "models/cnn/scaler_y.pkl")
 EXPECTED_BANDS = 2041
 WAVELENGTH_START = 405
 WAVELENGTH_END = 2445
-SAMPLE_DATA_PATH = "data/D3.2_20240117_ProbeField_Preprocessed_Spectra_DT_EPO_V1.csv"
+SAMPLE_DATA_PATH = r"D:\Crop Final\data\D3.2_20240117_ProbeField_Preprosessed_Spectra_DT_EPO_V1.csv"
+
+# ==================== Fertility Model Definitions ====================
+class FertilityMLP(nn.Module):
+    def __init__(self, input_dim=12, hidden_dims=[256, 128, 64], dropout=0.2):
+        super().__init__()
+        layers = []
+        prev_dim = input_dim
+        for h in hidden_dims:
+            layers.append(nn.Linear(prev_dim, h))
+            layers.append(nn.BatchNorm1d(h))
+            layers.append(nn.ReLU())
+            layers.append(nn.Dropout(dropout))
+            prev_dim = h
+        layers.append(nn.Linear(prev_dim, 1))
+        layers.append(nn.Sigmoid())
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, x):
+        return self.net(x)
+
+FERTILITY_MODEL_PATH = os.path.join(SCRIPT_DIR, "models/mlp_model_improved/fertility_model_final.pth")
+FERTILITY_SCALER_PATH = os.path.join(SCRIPT_DIR, "models/mlp_model_improved/scaler.pkl")
+FERTILITY_FEATURES = ['N', 'P', 'K', 'ph', 'ec', 'oc', 'S', 'zn', 'fe', 'cu', 'Mn', 'B']
+FERTILITY_DATA_PATH = r"D:\Crop Final\data\Soil Fertility Data (Modified Data).csv"
+
+# ==================== Audio Model Definitions (Pest Sound) ====================
+AUDIO_MODEL_DIR = os.path.join(SCRIPT_DIR, "models", "audio_model")
+AUDIO_ENCODER_PATH = os.path.join(AUDIO_MODEL_DIR, "label_encoder.pkl")
+
+# Prioritise .h5 files (directly loadable by Keras 3)
+AUDIO_MODEL_CANDIDATES = [
+    "final_model.h5",
+    "best_model.h5",
+    "final_model.keras.zip",
+    "best_model.keras.zip",
+    "final_model.keras",
+    "best_model.keras"
+]
+
+# Audio feature extraction parameters
+AUDIO_SAMPLE_RATE = 22050      # Hz
+AUDIO_DURATION = 5.0            # seconds
+AUDIO_N_MELS = 128
+AUDIO_N_FFT = 2048
+AUDIO_HOP_LENGTH = 512
+AUDIO_N_CHANNELS = 1
 
 # ==================== Load Models (cached) ====================
 @st.cache_resource
@@ -95,12 +149,168 @@ def load_cnn():
     scaler_y = joblib.load(CNN_SCALER_Y)
     return model, scaler_X, scaler_y, device
 
+@st.cache_resource
+def load_fertility():
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model = FertilityMLP()
+    model.load_state_dict(torch.load(FERTILITY_MODEL_PATH, map_location=device))
+    model.to(device)
+    model.eval()
+    scaler = joblib.load(FERTILITY_SCALER_PATH)
+    return model, scaler, device
+
+@st.cache_resource
+def load_audio_model():
+    """Load Keras CRNN model and label encoder for pest sound classification."""
+    if not os.path.exists(AUDIO_MODEL_DIR):
+        st.sidebar.error(f"Audio model directory not found: {AUDIO_MODEL_DIR}")
+        return None, None
+
+    # Try each candidate silently
+    model_path = None
+    last_error = None
+    for candidate in AUDIO_MODEL_CANDIDATES:
+        full_path = os.path.join(AUDIO_MODEL_DIR, candidate)
+        if os.path.exists(full_path):
+            try:
+                model = tf.keras.models.load_model(full_path)
+                # Success – break out
+                model_path = full_path
+                break
+            except Exception as e:
+                last_error = e
+                continue
+
+    if model_path is None:
+        st.sidebar.error(f"No loadable model found in {AUDIO_MODEL_DIR}. Last error: {last_error}")
+        return None, None
+
+    # Load encoder
+    try:
+        with open(AUDIO_ENCODER_PATH, 'rb') as f:
+            encoder = pickle.load(f)
+    except Exception as e:
+        st.sidebar.error(f"Error loading label encoder: {e}")
+        return None, None
+
+    st.sidebar.success(f"✅ Audio model loaded")
+    return model, encoder
+
+# ==================== Load dataset and compute class medians for fertility sample buttons ====================
+@st.cache_data
+def get_fertility_class_medians():
+    df = pd.read_csv(FERTILITY_DATA_PATH)
+    class_medians = {}
+    for cls in [0, 1, 2]:
+        subset = df[df['fertility'] == cls]
+        if len(subset) > 0:
+            med = subset[FERTILITY_FEATURES].median().to_dict()
+            class_medians[cls] = med
+        else:
+            class_medians[cls] = {f: 0 for f in FERTILITY_FEATURES}
+    return class_medians
+
+# ==================== Feature extraction for audio (pest sound) ====================
+def extract_audio_features(file_path):
+    try:
+        audio, sr = librosa.load(file_path, sr=AUDIO_SAMPLE_RATE, duration=AUDIO_DURATION)
+        mel = librosa.feature.melspectrogram(
+            y=audio, sr=sr,
+            n_mels=AUDIO_N_MELS,
+            n_fft=AUDIO_N_FFT,
+            hop_length=AUDIO_HOP_LENGTH
+        )
+        mel_db = librosa.power_to_db(mel, ref=np.max)
+        mel_db = mel_db.T  # (time, n_mels)
+        features = mel_db[..., np.newaxis]          # (time, n_mels, 1)
+        features = np.expand_dims(features, axis=0) # (1, time, n_mels, 1)
+        return features
+    except Exception as e:
+        st.error(f"Feature extraction failed: {e}")
+        return None
+
+# ==================== Helper functions for audio tab ====================
+def get_audio_info(audio_path):
+    try:
+        audio, sr = librosa.load(audio_path, sr=None)
+        duration = len(audio) / sr
+        return {
+            'duration': duration,
+            'sample_rate': sr,
+            'file_size': os.path.getsize(audio_path) / 1024
+        }
+    except:
+        return None
+
+def plot_waveform(audio_path):
+    try:
+        audio, sr = librosa.load(audio_path, sr=None)
+        fig, ax = plt.subplots(figsize=(10, 3))
+        librosa.display.waveshow(audio, sr=sr, ax=ax, color='#2E7D32')
+        ax.set_title('Waveform')
+        ax.set_xlabel('Time (s)')
+        ax.set_ylabel('Amplitude')
+        ax.grid(True, alpha=0.3)
+        return fig
+    except:
+        return None
+
+def plot_spectrogram(audio_path):
+    try:
+        audio, sr = librosa.load(audio_path, sr=AUDIO_SAMPLE_RATE, duration=AUDIO_DURATION)
+        mel = librosa.feature.melspectrogram(
+            y=audio, sr=sr,
+            n_mels=AUDIO_N_MELS,
+            n_fft=AUDIO_N_FFT,
+            hop_length=AUDIO_HOP_LENGTH
+        )
+        mel_db = librosa.power_to_db(mel)
+        fig, ax = plt.subplots(figsize=(10, 4))
+        img = librosa.display.specshow(
+            mel_db, sr=sr, hop_length=AUDIO_HOP_LENGTH,
+            x_axis='time', y_axis='mel', ax=ax
+        )
+        plt.colorbar(img, ax=ax, format='%+2.0f dB')
+        ax.set_title('Mel-Spectrogram')
+        return fig
+    except:
+        return None
+
+def create_confidence_gauge(confidence):
+    fig = go.Figure(go.Indicator(
+        mode="gauge+number",
+        value=confidence * 100,
+        title={'text': "Confidence"},
+        domain={'x': [0, 1], 'y': [0, 1]},
+        gauge={
+            'axis': {'range': [None, 100]},
+            'bar': {'color': "#2E7D32"},
+            'steps': [
+                {'range': [0, 50], 'color': "#ffcccc"},
+                {'range': [50, 75], 'color': "#ffffcc"},
+                {'range': [75, 100], 'color': "#ccffcc"}
+            ],
+            'threshold': {
+                'line': {'color': "red", 'width': 4},
+                'thickness': 0.75,
+                'value': 90
+            }
+        }
+    ))
+    fig.update_layout(height=200, margin=dict(l=10, r=10, t=30, b=10))
+    return fig
+
 # ==================== Sidebar ====================
 st.sidebar.header("Navigation")
-app_mode = st.sidebar.radio("Choose model", ["Soil Moisture (Multi‑modal)", "Soil Organic Carbon (CNN)"])
+app_mode = st.sidebar.radio(
+    "Choose model",
+    ["Soil Moisture (Multi‑modal)", "Soil Organic Carbon (CNN)", 
+     "Fertility Score (MLP)", "Pest Sound (CRNN)"]
+)
 
 # ==================== Multi‑modal Tab ====================
 if app_mode == "Soil Moisture (Multi‑modal)":
+    # ... (unchanged, same as before) ...
     st.header("🌧️ Soil Moisture Predictor (Multi‑modal GRU + Attention)")
     st.markdown("Predict soil moisture at **20 cm depth** for the next hour using sensor data.")
 
@@ -195,7 +405,8 @@ if app_mode == "Soil Moisture (Multi‑modal)":
             st.error("Sample data file not found.")
 
 # ==================== CNN Tab ====================
-else:
+elif app_mode == "Soil Organic Carbon (CNN)":
+    # ... (unchanged) ...
     st.header("🌿 Soil Organic Carbon Predictor (CNN)")
     st.markdown("Upload a soil spectrum (reflectance values from 405 nm to 2445 nm) to estimate **Total Organic Carbon (TOC)**.")
 
@@ -230,9 +441,15 @@ else:
                 actual_toc = None
             else:
                 sample_spectrum = sample_df[spectral_cols].values.astype(np.float32).flatten()
-                actual_toc = sample_df['TOC'].values[0]
-                st.subheader("Sample Spectrum")
-                st.write(f"Actual TOC: **{actual_toc:.3f}** %")
+                toc_val = sample_df['TOC'].values[0]
+                try:
+                    actual_toc = float(toc_val)
+                except ValueError:
+                    actual_toc = None
+                    st.warning("TOC value in sample is not numeric.")
+                else:
+                    st.subheader("Sample Spectrum")
+                    st.write(f"Actual TOC: **{actual_toc:.3f}** %")
         except Exception as e:
             st.warning(f"Could not load sample: {e}. Using random spectrum.")
             sample_spectrum = np.random.randn(EXPECTED_BANDS).astype(np.float32)
@@ -243,13 +460,17 @@ else:
             st.success(f"### Predicted TOC: **{pred:.3f}** %")
             if actual_toc is not None:
                 st.info(f"Actual: {actual_toc:.3f} % | Difference: {pred - actual_toc:.3f}")
-            # Plot spectrum
             fig, ax = plt.subplots(figsize=(10, 4))
             wavelengths = np.arange(WAVELENGTH_START, WAVELENGTH_END+1)
-            ax.plot(wavelengths, sample_spectrum, linewidth=1)
+            ax.plot(wavelengths, sample_spectrum, linewidth=1, color='blue')
             ax.set_xlabel('Wavelength (nm)')
             ax.set_ylabel('Reflectance (scaled)')
             ax.set_title('Input Spectrum')
+            textstr = f'Predicted TOC: {pred:.3f}%'
+            if actual_toc is not None:
+                textstr += f'\nActual TOC: {actual_toc:.3f}%'
+            ax.text(0.05, 0.95, textstr, transform=ax.transAxes, fontsize=12,
+                    verticalalignment='top', bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
             st.pyplot(fig)
 
     elif uploaded_file is not None:
@@ -268,19 +489,244 @@ else:
                     st.success(f"### Predicted TOC: **{pred:.3f}** %")
                     fig, ax = plt.subplots(figsize=(10, 4))
                     wavelengths = np.arange(WAVELENGTH_START, WAVELENGTH_END+1)
-                    ax.plot(wavelengths, spectrum, linewidth=1)
+                    ax.plot(wavelengths, spectrum, linewidth=1, color='blue')
                     ax.set_xlabel('Wavelength (nm)')
                     ax.set_ylabel('Reflectance (scaled)')
                     ax.set_title('Uploaded Spectrum')
+                    textstr = f'Predicted TOC: {pred:.3f}%'
+                    ax.text(0.05, 0.95, textstr, transform=ax.transAxes, fontsize=12,
+                            verticalalignment='top', bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
                     st.pyplot(fig)
         except Exception as e:
-            st.error(f"Error reading file: {e}")   # <-- missing except added
+            st.error(f"Error reading file: {e}")
     else:
         st.info("👈 Upload a CSV file with one row of spectral data, or use the sample spectrum.")
 
+# ==================== Fertility Tab ====================
+elif app_mode == "Fertility Score (MLP)":
+    # ... (unchanged) ...
+    st.header("🌾 Soil Fertility Predictor (MLP)")
+    st.markdown("Enter soil chemical properties to estimate a **fertility score** (0 = low, 1 = high).")
+
+    try:
+        fertility_model, fertility_scaler, fertility_device = load_fertility()
+        st.sidebar.success("✅ Fertility model loaded")
+    except Exception as e:
+        st.sidebar.error(f"Error loading fertility model: {e}")
+        st.stop()
+
+    class_medians = get_fertility_class_medians()
+    DEFAULT_VALS = class_medians.get(1, {f: 0 for f in FERTILITY_FEATURES})
+    SAMPLE_LOW = class_medians.get(0, DEFAULT_VALS)
+    SAMPLE_MEDIUM = class_medians.get(1, DEFAULT_VALS)
+    SAMPLE_HIGH = class_medians.get(2, DEFAULT_VALS)
+
+    if 'fertility_vals' not in st.session_state:
+        st.session_state.fertility_vals = DEFAULT_VALS.copy()
+
+    st.sidebar.header("Input Values")
+    cols = st.sidebar.columns(3)
+    for i, feature in enumerate(FERTILITY_FEATURES):
+        with cols[i % 3]:
+            current_val = st.session_state.fertility_vals[feature]
+            new_val = st.number_input(f"{feature}", value=current_val, format="%.2f")
+            st.session_state.fertility_vals[feature] = new_val
+
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("**Load sample values**")
+
+    def set_sample(sample_dict):
+        st.session_state.fertility_vals = sample_dict.copy()
+        st.rerun()
+
+    col1, col2, col3 = st.sidebar.columns(3)
+    with col1:
+        if st.button("🌱 Low", use_container_width=True):
+            set_sample(SAMPLE_LOW)
+    with col2:
+        if st.button("🌿 Medium", use_container_width=True):
+            set_sample(SAMPLE_MEDIUM)
+    with col3:
+        if st.button("🌳 High", use_container_width=True):
+            set_sample(SAMPLE_HIGH)
+
+    if st.sidebar.button("Predict Fertility", key="fertility_predict", type="primary"):
+        input_values = [st.session_state.fertility_vals[f] for f in FERTILITY_FEATURES]
+        input_array = np.array(input_values, dtype=np.float32).reshape(1, -1)
+        input_scaled = fertility_scaler.transform(input_array)
+
+        print("\n--- Fertility Prediction ---")
+        print("Raw inputs :", input_values)
+        print("Scaled     :", input_scaled.flatten())
+
+        tensor = torch.tensor(input_scaled, dtype=torch.float32).to(fertility_device)
+
+        with torch.no_grad():
+            raw_output = fertility_model(tensor).cpu().numpy()[0, 0]
+            print("Raw model output:", raw_output)
+
+        pred_scaled = float(raw_output)
+
+        if pred_scaled < 0.25:
+            fertility_class = "Low"
+            color = "🔴"
+        elif pred_scaled < 0.75:
+            fertility_class = "Medium"
+            color = "🟡"
+        else:
+            fertility_class = "High"
+            color = "🟢"
+
+        st.success(f"### Predicted Fertility Score: **{pred_scaled:.3f}**")
+        st.info(f"**Fertility Class:** {color} {fertility_class}")
+
+        fig, ax = plt.subplots(figsize=(6, 1.5))
+        ax.barh([0], [pred_scaled], color='green', height=0.5)
+        ax.set_xlim(0, 1)
+        ax.set_yticks([])
+        ax.set_xticks([0, 0.25, 0.5, 0.75, 1])
+        ax.axvline(0.25, color='orange', linestyle='--', alpha=0.7)
+        ax.axvline(0.75, color='red', linestyle='--', alpha=0.7)
+        ax.set_xlabel('Fertility Score')
+        ax.set_title('Soil Fertility Gauge')
+        st.pyplot(fig)
+
+        imp_path = "models/mlp_model_improved/feature_importance.png"
+        if os.path.exists(imp_path):
+            st.image(imp_path, caption="Feature Importance (higher = more important)")
+
+# ==================== Pest Sound (CRNN) Tab ====================
+else:
+    st.header("🐞 Pest Sound Classification (CRNN)")
+    st.markdown("Upload an audio file of an insect sound to identify the pest species.")
+
+    # Load audio model (cached)
+    audio_model, audio_encoder = load_audio_model()
+    if audio_model is None or audio_encoder is None:
+        st.sidebar.error("❌ Audio model not loaded. Check files in audio_model/")
+        st.stop()
+    # else: success message already shown in loader
+
+    # Single prediction UI
+    col1, col2 = st.columns([1, 1])
+
+    with col1:
+        st.subheader("Upload Audio File")
+        uploaded_file = st.file_uploader(
+            "Choose a WAV/MP3 file",
+            type=['wav', 'mp3', 'ogg', 'm4a'],
+            key="audio_upload"
+        )
+
+        if uploaded_file is not None:
+            # Save temporarily
+            temp_path = "temp_audio.wav"
+            with open(temp_path, "wb") as f:
+                f.write(uploaded_file.getbuffer())
+
+            # Display audio info
+            audio_info = get_audio_info(temp_path)
+            if audio_info:
+                st.markdown("**Audio Information:**")
+                st.json({
+                    "Duration": f"{audio_info['duration']:.2f} s",
+                    "Sample Rate": f"{audio_info['sample_rate']} Hz",
+                    "File Size": f"{audio_info['file_size']:.1f} KB"
+                })
+
+            # Audio player
+            st.audio(temp_path)
+
+            # Optionally show waveform and spectrogram
+            with st.expander("Show waveform & spectrogram"):
+                fig_wave = plot_waveform(temp_path)
+                if fig_wave:
+                    st.pyplot(fig_wave)
+                fig_spec = plot_spectrogram(temp_path)
+                if fig_spec:
+                    st.pyplot(fig_spec)
+
+    with col2:
+        if uploaded_file is not None:
+            st.subheader("Prediction Results")
+
+            with st.spinner("Analyzing audio..."):
+                # Extract features
+                features = extract_audio_features(temp_path)
+                if features is not None:
+                    # Predict
+                    predictions = audio_model.predict(features, verbose=0)[0]
+
+                    # Get top 5 predictions
+                    top_k = 5
+                    top_indices = np.argsort(predictions)[-top_k:][::-1]
+
+                    # Main prediction
+                    main_idx = top_indices[0]
+                    main_pest = audio_encoder.inverse_transform([main_idx])[0]
+                    main_confidence = predictions[main_idx]
+
+                    # Display main prediction
+                    st.markdown("### 🎯 Primary Prediction")
+                    st.markdown(f"#### **{main_pest}**")
+                    conf_pct = main_confidence * 100
+                    if main_confidence > 0.8:
+                        conf_class = "confidence-high"
+                    elif main_confidence > 0.5:
+                        conf_class = "confidence-medium"
+                    else:
+                        conf_class = "confidence-low"
+                    st.markdown(f"##### Confidence: <span class='{conf_class}'>{conf_pct:.2f}%</span>", unsafe_allow_html=True)
+
+                    # Gauge chart
+                    gauge_fig = create_confidence_gauge(main_confidence)
+                    st.plotly_chart(gauge_fig, use_container_width=True)
+
+                    # Top K predictions
+                    st.subheader(f"📊 Top {top_k} Predictions")
+                    pred_data = []
+                    for i, idx in enumerate(top_indices, 1):
+                        pest = audio_encoder.inverse_transform([idx])[0]
+                        conf = predictions[idx]
+                        pred_data.append({
+                            "Rank": i,
+                            "Pest Species": pest,
+                            "Confidence": f"{conf*100:.2f}%",
+                            "Probability": conf
+                        })
+                    pred_df = pd.DataFrame(pred_data)
+
+                    # Bar chart
+                    fig = px.bar(
+                        pred_df,
+                        x="Confidence",
+                        y="Pest Species",
+                        orientation='h',
+                        color="Confidence",
+                        color_continuous_scale=["#ffcccc", "#ffffcc", "#ccffcc"],
+                        title="Prediction Probabilities"
+                    )
+                    fig.update_layout(height=400)
+                    st.plotly_chart(fig, use_container_width=True)
+
+                    # Table
+                    st.dataframe(pred_df[["Rank", "Pest Species", "Confidence"]], use_container_width=True)
+                else:
+                    st.error("Failed to extract features from audio")
+
+            # Clean up temp file
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+        else:
+            st.info("👆 Upload an audio file to get started")
+
+# ==================== Footer ====================
 st.markdown("---")
 st.markdown("""
 ### 📋 Instructions
 - **Soil Moisture (Multi‑modal)**: Upload a CSV with at least 24 rows of sensor data. Required columns are listed in the app.
 - **Soil Organic Carbon (CNN)**: Upload a CSV with a single row containing exactly 2041 reflectance values (wavelengths 405–2445 nm). No header.
+- **Fertility Score (MLP)**: Enter the 12 soil chemical properties manually, or load one of the three sample profiles.
+- **Pest Sound (CRNN)**: Upload an audio file (WAV, MP3, etc.) to identify the pest species.
 """)
