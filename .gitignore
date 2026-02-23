@@ -26,6 +26,8 @@ build/
 *.csv
 *.npz
 data/
+crnn_samples/
+cnn_samples/
 
 # IDE
 .vscode/
